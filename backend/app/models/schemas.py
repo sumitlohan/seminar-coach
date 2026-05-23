@@ -1,0 +1,186 @@
+from __future__ import annotations
+from datetime import datetime
+from enum import Enum
+from typing import Optional
+from pydantic import BaseModel, Field
+import uuid
+
+
+def new_id() -> str:
+    return str(uuid.uuid4())
+
+
+# ── Enums ────────────────────────────────────────────────────────────────────
+
+class SessionStatus(str, Enum):
+    idle = "idle"
+    ready = "ready"
+    presenting = "presenting"
+    qa_active = "qa_active"
+    ended = "ended"
+
+
+class QASessionStatus(str, Enum):
+    active = "active"
+    completed = "completed"
+
+
+class QuestionType(str, Enum):
+    factual = "factual"
+    conceptual = "conceptual"
+    application = "application"
+    critical = "critical"
+    clarification = "clarification"
+
+
+# ── Slide models ──────────────────────────────────────────────────────────────
+
+class SlideInfo(BaseModel):
+    slide_index: int
+    image_url: str
+    text_content: str
+
+
+class SlideDeck(BaseModel):
+    id: str = Field(default_factory=new_id)
+    session_id: str
+    filename: str
+    total_slides: int
+    slides: list[SlideInfo]
+
+
+# ── Session models ────────────────────────────────────────────────────────────
+
+class Session(BaseModel):
+    id: str = Field(default_factory=new_id)
+    title: str
+    status: SessionStatus = SessionStatus.idle
+    slide_deck_id: Optional[str] = None
+    current_slide_index: int = 0
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    started_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
+
+
+class CreateSessionRequest(BaseModel):
+    title: str
+
+
+class SessionResponse(BaseModel):
+    id: str
+    title: str
+    status: SessionStatus
+    slide_deck_id: Optional[str]
+    current_slide_index: int
+    created_at: datetime
+    started_at: Optional[datetime]
+    ended_at: Optional[datetime]
+    slide_deck: Optional[SlideDeck] = None
+
+
+# ── Analysis models ───────────────────────────────────────────────────────────
+
+class ExpressionData(BaseModel):
+    dominant: str = "neutral"
+    confidence: float = 0.0
+    eye_contact: bool = True
+    note: str = ""
+
+
+class SegmentAnalysis(BaseModel):
+    id: str = Field(default_factory=new_id)
+    session_id: str
+    slide_index: int
+    transcript: str = ""
+    pace_wpm: float = 0.0
+    filler_count: int = 0
+    filler_words: list[str] = Field(default_factory=list)
+    coverage_score: float = 0.0
+    expression_summary: dict = Field(default_factory=dict)
+    feedback_text: str = ""
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ── Q&A models ────────────────────────────────────────────────────────────────
+
+class QAQuestion(BaseModel):
+    id: str = Field(default_factory=new_id)
+    qa_session_id: str
+    question_index: int
+    text: str
+    question_type: QuestionType
+    answer_transcript: Optional[str] = None
+    score: Optional[float] = None
+    feedback: Optional[str] = None
+    follow_up_text: Optional[str] = None
+    follow_up_answered: bool = False
+
+
+class QASession(BaseModel):
+    id: str = Field(default_factory=new_id)
+    session_id: str
+    trigger_slide_index: int
+    status: QASessionStatus = QASessionStatus.active
+    questions: list[QAQuestion] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ── WebSocket message schemas ─────────────────────────────────────────────────
+
+class WSEventType(str, Enum):
+    # client → server
+    audio_chunk = "audio_chunk"
+    video_frame = "video_frame"
+    slide_advance = "slide_advance"
+    qa_trigger = "qa_trigger"
+    answer_done = "answer_done"
+    session_start = "session_start"
+    session_end = "session_end"
+
+    # server → client
+    transcript_update = "transcript_update"
+    expression_update = "expression_update"
+    slide_feedback = "slide_feedback"
+    qa_question = "qa_question"
+    qa_evaluation = "qa_evaluation"
+    qa_complete = "qa_complete"
+    session_report = "session_report"
+    error = "error"
+    status_update = "status_update"
+
+
+class WSMessage(BaseModel):
+    type: str
+    session_id: Optional[str] = None
+    data: Optional[str] = None          # base64 audio/video
+    slide_index: Optional[int] = None
+    payload: Optional[dict] = None
+
+
+# ── Session report ────────────────────────────────────────────────────────────
+
+class SlideScore(BaseModel):
+    slide_index: int
+    pace_wpm: float
+    filler_count: int
+    coverage_score: float
+    feedback: str
+
+
+class QAScore(BaseModel):
+    question: str
+    question_type: str
+    score: float
+    feedback: str
+
+
+class SessionReport(BaseModel):
+    session_id: str
+    overall_grade: str
+    delivery_score: float
+    content_score: float
+    qa_score: float
+    slide_scores: list[SlideScore]
+    qa_scores: list[QAScore]
+    top_recommendations: list[str]
+    total_duration_minutes: float
