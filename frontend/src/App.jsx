@@ -22,12 +22,20 @@ export default function App() {
   const [expression, setExpression] = useState(null)
   const [feedbacks, setFeedbacks] = useState([])
 
+  // Audience profile (set before session start)
+  const [audienceProfile, setAudienceProfile] = useState({
+    audience_type: 'Mixed',
+    technical_level: 'Intermediate',
+    context: '',
+  })
+
   // Q&A state
   const [qaQuestion, setQaQuestion] = useState(null)
   const [qaEvaluation, setQaEvaluation] = useState(null)
   const [qaComplete, setQaComplete] = useState(null)
   const [isAnswering, setIsAnswering] = useState(false)
   const [answerTranscript, setAnswerTranscript] = useState('')
+  const [followUpFeedback, setFollowUpFeedback] = useState(null)
 
   // Report
   const [report, setReport] = useState(null)
@@ -47,6 +55,7 @@ export default function App() {
           setQaEvaluation(null)
           setQaComplete(null)
           setAnswerTranscript('')
+          setFollowUpFeedback(null)
         }
         break
 
@@ -73,6 +82,11 @@ export default function App() {
         setQaEvaluation(null)
         setIsAnswering(false)
         setAnswerTranscript('')
+        setFollowUpFeedback(null)
+        break
+
+      case 'qa_followup_feedback':
+        setFollowUpFeedback(msg.payload)
         break
 
       case 'qa_evaluation':
@@ -165,7 +179,7 @@ export default function App() {
       return   // do NOT switch to session view — no recording would happen
     }
     setView('session')
-    send({ type: 'session_start', session_id: sessionId })
+    send({ type: 'session_start', session_id: sessionId, payload: { audience_profile: audienceProfile } })
   }
 
   // ── Session handlers ──────────────────────────────────────────────────────
@@ -214,6 +228,7 @@ export default function App() {
     setQaEvaluation(null)
     setQaComplete(null)
     setAnswerTranscript('')
+    setFollowUpFeedback(null)
     setReport(null)
     setError(null)
   }
@@ -262,6 +277,10 @@ export default function App() {
                   }
                   <input ref={fileInputRef} type="file" accept=".pdf" style={{ display: 'none' }} onChange={handleUploadSlides} />
                 </div>
+
+                {slides.length > 0 && (
+                  <AudienceProfileForm profile={audienceProfile} onChange={setAudienceProfile} />
+                )}
 
                 <MicStatus state={micPermission} />
 
@@ -335,6 +354,8 @@ export default function App() {
               onAnswerDone={handleAnswerDone}
               isAnswering={isAnswering}
               answerTranscript={answerTranscript}
+              followUpFeedback={followUpFeedback}
+              onDismissFollowUpFeedback={() => setFollowUpFeedback(null)}
             />
           ) : (
             <FeedbackPanel
@@ -351,6 +372,85 @@ export default function App() {
           ⚠ {error}
         </div>
       )}
+    </div>
+  )
+}
+
+function AudienceProfileForm({ profile, onChange }) {
+  const AUDIENCE_OPTIONS = [
+    { value: '1st-2nd yr UG',       label: '1st–2nd UG' },
+    { value: '3rd-4th yr UG',       label: '3rd–4th UG' },
+    { value: 'Postgrad / Research', label: 'Postgrad' },
+    { value: 'Industry Professional', label: 'Professional' },
+    { value: 'Mixed',               label: 'Mixed' },
+  ]
+  const LEVEL_OPTIONS = [
+    { value: 'Beginner',     label: 'Beginner' },
+    { value: 'Intermediate', label: 'Intermediate' },
+    { value: 'Advanced',     label: 'Advanced' },
+  ]
+
+  const pillStyle = (selected, color = 'var(--accent)') => ({
+    padding: '4px 10px',
+    borderRadius: 99,
+    border: `1px solid ${selected ? color : 'var(--border)'}`,
+    background: selected ? color : 'var(--surface)',
+    color: selected ? '#fff' : 'var(--text2)',
+    fontSize: 11,
+    cursor: 'pointer',
+    transition: 'all 0.15s',
+  })
+
+  return (
+    <div style={{
+      display: 'flex', flexDirection: 'column', gap: 10,
+      padding: '12px 14px',
+      background: 'var(--surface2)',
+      borderRadius: 8,
+      border: '1px solid var(--border)',
+    }}>
+      <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>
+        Who are you presenting to?{' '}
+        <span style={{ color: 'var(--text2)', fontWeight: 400 }}>(helps calibrate Q&amp;A difficulty)</span>
+      </div>
+
+      <div>
+        <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--text2)', marginBottom: 5, letterSpacing: '0.06em' }}>AUDIENCE</div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+          {AUDIENCE_OPTIONS.map(opt => (
+            <button
+              key={opt.value}
+              onClick={() => onChange({ ...profile, audience_type: opt.value })}
+              style={pillStyle(profile.audience_type === opt.value)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--text2)', marginBottom: 5, letterSpacing: '0.06em' }}>TECHNICAL LEVEL</div>
+        <div style={{ display: 'flex', gap: 5 }}>
+          {LEVEL_OPTIONS.map(opt => (
+            <button
+              key={opt.value}
+              onClick={() => onChange({ ...profile, technical_level: opt.value })}
+              style={pillStyle(profile.technical_level === opt.value, 'var(--accent2)')}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <input
+        style={{ width: '100%', fontSize: 12 }}
+        placeholder='Extra context, e.g. "Know Python, new to ML" (optional, max 200 chars)'
+        value={profile.context}
+        maxLength={200}
+        onChange={e => onChange({ ...profile, context: e.target.value })}
+      />
     </div>
   )
 }

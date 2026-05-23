@@ -19,6 +19,7 @@ from google.genai import types
 from google.genai.errors import ClientError, ServerError
 
 from app.config.settings import settings
+from app.services.gemini_client import get_gemini_client
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,7 @@ _QA_STYLE = (
 
 class TTSService:
     def __init__(self) -> None:
-        self._client = genai.Client(api_key=settings.gemini.api_key)
+        self._client = get_gemini_client()
         self._models = settings.gemini.get_tts_models()
         self._voice = settings.gemini.tts_voice
         self._sample_rate = settings.audio.sample_rate

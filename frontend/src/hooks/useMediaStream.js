@@ -238,8 +238,58 @@ export function useMediaStream(sessionId, send) {
   }, [sessionId, send])
 
   const stopAnswerRecording = useCallback(() => {
-    answerRecorderRef.current?.stop()
-    send({ type: 'answer_done', session_id: sessionId })
+    const ar = answerRecorderRef.current
+    if (!ar || ar.state === 'inactive') {
+      // Recorder never started or already stopped — still signal done
+      send({ type: 'answer_done', session_id: sessionId })
+      return
+    }
+
+    // We need to send answer_done AFTER all buffered audio chunks have been
+    // encoded and sent.  MediaRecorder.stop() fires a final ondataavailable
+    // event asynchronously BEFORE onstop fires.  That ondataavailable handler
+    // is also async (arrayBuffer() is a microtask).  So we must wait for:
+    //   1. ar.onstop  (recorder has flushed all audio)
+    //   2. all in-flight arrayBuffer() awaits to complete (pendingOps == 0)
+    // Only then do we send answer_done, guaranteeing the server receives all
+    // audio chunks before it tries to transcribe.
+    let pendingOps = 0
+    let recorderStopped = false
+
+    const maybeFinish = () => {
+      if (recorderStopped && pendingOps === 0) {
+        send({ type: 'answer_done', session_id: sessionId })
+      }
+    }
+
+    // Override ondataavailable to track async encode operations
+    ar.ondataavailable = async (e) => {
+      if (e.data.size === 0) return
+      pendingOps++
+      try {
+        const buf = await e.data.arrayBuffer()
+        const b64 = arrayBufferToBase64(buf)
+        send({
+          type: 'audio_chunk',
+          session_id: sessionId,
+          data: b64,
+          mime_type: ar.mimeType || mimeTypeRef.current,
+          source: 'answer',
+        })
+      } catch (err) {
+        console.error('[SeminarCoach] answer chunk encode error:', err)
+      } finally {
+        pendingOps--
+        maybeFinish()
+      }
+    }
+
+    ar.onstop = () => {
+      recorderStopped = true
+      maybeFinish()
+    }
+
+    ar.stop()
   }, [sessionId, send])
 
   return { start, stop, setVideoRef, recording, startAnswerRecording, stopAnswerRecording, streamRef }

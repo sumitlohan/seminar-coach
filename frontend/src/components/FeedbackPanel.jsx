@@ -72,6 +72,21 @@ export function FeedbackPanel({ feedbacks, transcript, slideIndex }) {
             </div>
           )}
 
+          {/* Guidelines check indicators — shown only when backend provides them */}
+          {(latest.so_what_present !== null && latest.so_what_present !== undefined) && (
+            <div style={styles.guidelinesRow}>
+              <GuidelinePill label='"So What?"' ok={latest.so_what_present} />
+              <GuidelinePill label="Connector" ok={latest.verbal_connector_present} />
+              <GuidelinePill label="Engagement" ok={latest.audience_engagement_present} />
+              <GuidelinePill label="Story" ok={latest.storytelling_present} />
+              {latest.simplicity_score !== null && latest.simplicity_score !== undefined && (
+                <span style={{ fontSize: 10, color: 'var(--text2)', marginLeft: 2 }}>
+                  simplicity {Math.round(latest.simplicity_score * 100)}%
+                </span>
+              )}
+            </div>
+          )}
+
           {latest.coverage_note && (
             <p style={styles.note}><strong>Coverage:</strong> {latest.coverage_note}</p>
           )}
@@ -94,6 +109,23 @@ export function FeedbackPanel({ feedbacks, transcript, slideIndex }) {
         </div>
       )}
     </div>
+  )
+}
+
+function GuidelinePill({ label, ok }) {
+  if (ok === null || ok === undefined) return null
+  return (
+    <span style={{
+      fontSize: 10,
+      padding: '2px 7px',
+      borderRadius: 99,
+      background: ok ? 'rgba(74,222,128,0.12)' : 'rgba(248,113,113,0.12)',
+      border: `1px solid ${ok ? '#4ade80' : '#f87171'}`,
+      color: ok ? '#4ade80' : '#f87171',
+      whiteSpace: 'nowrap',
+    }}>
+      {ok ? '✓' : '✗'} {label}
+    </span>
   )
 }
 
@@ -171,6 +203,7 @@ const styles = {
     borderBottom: '1px solid var(--border)',
   },
   fillerRow: { display: 'flex', gap: 4, flexWrap: 'wrap' },
+  guidelinesRow: { display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' },
   expressionRow: {
     display: 'flex',
     alignItems: 'center',

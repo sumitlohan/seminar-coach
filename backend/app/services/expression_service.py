@@ -15,6 +15,7 @@ from google.genai import types
 
 from app.config.settings import settings
 from app.models.schemas import ExpressionData
+from app.services.gemini_client import get_gemini_client
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +31,7 @@ Return raw JSON only, no markdown fences."""
 
 class ExpressionService:
     def __init__(self) -> None:
-        self._client = genai.Client(api_key=settings.gemini.api_key)
+        self._client = get_gemini_client()
         self._model = settings.gemini.llm_model
 
     def analyze_frame(self, image_b64: str) -> ExpressionData:

@@ -1,13 +1,23 @@
+from typing import Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 
 
 class GeminiSettings(BaseSettings):
-    api_key: str = Field(..., alias="GEMINI_API_KEY")
+    # ── Auth: use EITHER service-account credentials OR an API key ──────────
+    # When GOOGLE_CREDENTIALS_BASE64 is set the backend authenticates via
+    # Vertex AI (higher quotas, pay-per-use).  Otherwise GEMINI_API_KEY is
+    # used to talk to Google AI Studio (free tier, lower rate limits).
+    credentials_base64: Optional[str] = Field(None, alias="GOOGLE_CREDENTIALS_BASE64")
+    api_key: Optional[str] = Field(None, alias="GEMINI_API_KEY")
 
+    # Vertex AI region — only used when credentials_base64 is set
+    vertex_location: str = Field("us-central1", alias="VERTEX_AI_LOCATION")
+
+    # ── Model selection ──────────────────────────────────────────────────────
     llm_model: str = Field("gemini-2.5-flash", alias="GEMINI_LLM_MODEL")
     llm_fallback_models: str = Field(
-        default="gemini-2.0-flash-lite,gemini-2.0-flash,gemini-1.5-flash,gemini-1.5-flash-8b",
+        default="gemini-2.0-flash,gemini-1.5-flash",
         alias="GEMINI_LLM_FALLBACK_MODELS",
     )
 

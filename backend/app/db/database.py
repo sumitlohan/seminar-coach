@@ -86,6 +86,19 @@ async def init_db() -> None:
         """)
         await db.commit()
 
+        # ── Schema migrations (idempotent: ignore if column already exists) ──
+        _migrations = [
+            "ALTER TABLE sessions ADD COLUMN audience_profile TEXT",
+            "ALTER TABLE qa_questions ADD COLUMN follow_up_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE qa_questions ADD COLUMN root_question_id TEXT",
+        ]
+        for stmt in _migrations:
+            try:
+                await db.execute(stmt)
+                await db.commit()
+            except Exception:
+                pass  # column already exists — that's fine
+
 
 def now_iso() -> str:
     return datetime.utcnow().isoformat()

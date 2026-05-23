@@ -26,6 +26,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.db.database import get_db, now_iso
 from app.models.schemas import (
+    AudienceProfile, FollowUpStats,
     QASession, QAQuestion, QASessionStatus, SegmentAnalysis, SessionStatus,
     new_id, QuestionType,
 )
@@ -128,11 +129,15 @@ class SessionState:
     audio_init_segment: bytes = b""    # WebM/MP4 container header (no audio frames)
     last_stt_flush: float = field(default_factory=time.time)
 
+    # Audience profile (set from session_start message)
+    audience_profile: Optional[AudienceProfile] = None
+
     # Q&A state
     active_qa: Optional[QASession] = None
     qa_question_idx: int = 0
     qa_answer_audio: bytes = b""
     qa_transcript_start_slide: int = 0  # slide index when last Q&A started
+    qa_tts_urls: dict = field(default_factory=dict)  # {question_idx: audio_url | None}
     frame_count: int = 0
 
     # All completed segments and QA sessions (for final report)
@@ -160,7 +165,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
             event_type = msg.get("type")
 
             if event_type == "session_start":
-                await _handle_session_start(websocket, state)
+                await _handle_session_start(websocket, state, msg)
 
             elif event_type == "audio_chunk":
                 await _handle_audio_chunk(websocket, state, msg)
@@ -193,9 +198,27 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
 
 # ── Event handlers ────────────────────────────────────────────────────────────
 
-async def _handle_session_start(ws: WebSocket, state: SessionState):
+async def _handle_session_start(ws: WebSocket, state: SessionState, msg: dict):
     state.session_start_time = time.time()
     state.slide_start_time = time.time()
+
+    # Capture audience profile from payload if provided
+    ap_raw = msg.get("payload", {}) or {}
+    ap_data = ap_raw.get("audience_profile")
+    if ap_data and isinstance(ap_data, dict):
+        try:
+            state.audience_profile = AudienceProfile(**ap_data)
+            profile_json = json.dumps(ap_data)
+            await _update_session_audience_profile(state.session_id, profile_json)
+            logger.info(
+                "Session %s: audience profile set — %s / %s",
+                state.session_id,
+                state.audience_profile.audience_type.value,
+                state.audience_profile.technical_level.value,
+            )
+        except Exception as exc:
+            logger.warning("Session %s: could not parse audience_profile: %s", state.session_id, exc)
+
     await _update_session_status(state.session_id, SessionStatus.presenting)
     await ws.send_json({"type": "status_update", "payload": {"status": "presenting"}})
     logger.info("Session %s started", state.session_id)
@@ -365,15 +388,20 @@ async def _handle_qa_trigger(ws: WebSocket, state: SessionState):
     # Generate questions — Gemini errors must not crash the WebSocket
     loop = asyncio.get_event_loop()
     qa_id = new_id()
+    total_slides = max(len(state.slide_deck_slides), 1)
     try:
         questions = await loop.run_in_executor(
             None,
             qa_engine.generate_questions,
-            qa_id, combined_transcript, slide_texts,
+            qa_id,
+            combined_transcript,
+            slide_texts,
+            state.current_slide_index,
+            total_slides,
+            state.audience_profile,
         )
     except Exception as exc:
         logger.warning("Session %s: Q&A question generation failed (%s) — aborting Q&A", state.session_id, exc)
-        # Revert to presenting so the session stays alive
         state.status = "presenting"
         await _update_session_status(state.session_id, SessionStatus.presenting)
         await ws.send_json({
@@ -381,7 +409,7 @@ async def _handle_qa_trigger(ws: WebSocket, state: SessionState):
             "payload": {
                 "avg_score": 0.0,
                 "questions_count": 0,
-                "error": "Q&A unavailable — Gemini API access issue (403). Check your GEMINI_API_KEY.",
+                "error": "Q&A unavailable — Gemini API access issue (403). Check your API credentials.",
             },
         })
         return
@@ -394,9 +422,29 @@ async def _handle_qa_trigger(ws: WebSocket, state: SessionState):
     )
     state.qa_question_idx = 0
     state.qa_answer_audio = b""
+    state.qa_tts_urls = {}
 
     # Save Q&A session to DB
     await _save_qa_session(state.active_qa)
+
+    # Pre-generate TTS for all questions in parallel (faster perceived latency)
+    tts_tasks = [
+        loop.run_in_executor(
+            None,
+            tts_service.synthesize_question,
+            state.session_id, i, q.text,
+        )
+        for i, q in enumerate(questions)
+    ]
+    tts_results = await asyncio.gather(*tts_tasks, return_exceptions=True)
+    for i, result in enumerate(tts_results):
+        if isinstance(result, Exception):
+            logger.warning("TTS pre-gen failed for q%d: %s", i, result)
+            state.qa_tts_urls[i] = None
+        else:
+            state.qa_tts_urls[i] = result
+
+    logger.info("Session %s: pre-generated TTS for %d questions", state.session_id, len(questions))
 
     # Ask first question
     await _ask_next_question(ws, state)
@@ -475,25 +523,58 @@ async def _handle_answer_done(ws: WebSocket, state: SessionState, msg: dict):
         },
     })
 
-    # If there's a follow-up and score < 0.8, ask it as a synthetic question.
-    # Guard: only add a follow-up to an original question (not another clarification)
-    # and cap total questions at 8 to prevent an infinite follow-up chain.
-    _MAX_QUESTIONS = 8
-    if (
+    # ── Follow-up logic ────────────────────────────────────────────────────────
+    # Rules:
+    #   1. Only root questions (not follow-ups) can spawn follow-ups.
+    #   2. Each root question may spawn at most _MAX_FOLLOW_UPS_PER_ROOT follow-ups.
+    #   3. When the 2nd follow-up is queued we emit qa_followup_feedback immediately.
+    # ─────────────────────────────────────────────────────────────────────────
+    _MAX_FOLLOW_UPS_PER_ROOT = 2
+    _SAFETY_TOTAL_CAP = 20  # extreme safety net
+
+    # Find the root question for this answer
+    root_q = question
+    if question.root_question_id is not None:
+        root_q = next(
+            (q for q in state.active_qa.questions if q.id == question.root_question_id),
+            question,  # fallback — shouldn't happen
+        )
+
+    can_follow_up = (
         follow_up
         and score < 0.8
-        and question.question_type != QuestionType.clarification
-        and len(state.active_qa.questions) < _MAX_QUESTIONS
-    ):
+        and question.question_type != QuestionType.clarification   # only root questions spawn follow-ups
+        and root_q.follow_up_count < _MAX_FOLLOW_UPS_PER_ROOT
+        and len(state.active_qa.questions) < _SAFETY_TOTAL_CAP
+    )
+
+    if can_follow_up:
+        root_q.follow_up_count += 1
         follow_q = QAQuestion(
             id=new_id(),
             qa_session_id=state.active_qa.id,
             question_index=len(state.active_qa.questions),
             text=follow_up,
             question_type=QuestionType.clarification,
+            root_question_id=root_q.id,
         )
         state.active_qa.questions.append(follow_q)
         question.follow_up_answered = True
+
+        # When the 2nd (max) follow-up is queued, warn the presenter now
+        if root_q.follow_up_count >= _MAX_FOLLOW_UPS_PER_ROOT:
+            ordinal = "2nd" if _MAX_FOLLOW_UPS_PER_ROOT == 2 else f"{_MAX_FOLLOW_UPS_PER_ROOT}th"
+            await ws.send_json({
+                "type": "qa_followup_feedback",
+                "payload": {
+                    "root_question": root_q.text[:120],
+                    "follow_up_count": root_q.follow_up_count,
+                    "message": (
+                        f"This is the {ordinal} follow-up on this question. "
+                        "Try to give more complete answers upfront to reduce follow-ups."
+                    ),
+                },
+            })
 
     # Move to next question
     state.qa_question_idx += 1
@@ -544,8 +625,12 @@ async def _handle_session_end(ws: WebSocket, state: SessionState):
 
     duration_minutes = (time.time() - state.session_start_time) / 60.0
 
+    # Aggregate follow-up stats across all completed Q&A sessions
+    aggregate_follow_up_stats = _compute_follow_up_stats(state.completed_qa_sessions)
+
     # Generate session report — fall back to a stub if Gemini is unavailable
     loop = asyncio.get_event_loop()
+    total_slides = len(state.slide_deck_slides)
     try:
         report = await loop.run_in_executor(
             None,
@@ -554,11 +639,14 @@ async def _handle_session_end(ws: WebSocket, state: SessionState):
             state.completed_segments,
             state.completed_qa_sessions,
             duration_minutes,
+            state.audience_profile,
+            aggregate_follow_up_stats,
+            total_slides,
         )
     except Exception as exc:
         logger.warning("Session %s: session report generation failed (%s) — sending stub report", state.session_id, exc)
         from app.models.schemas import SessionReport, SlideScore, QAScore
-        # Compute delivery score locally from pace data (ideal = 120-160 WPM)
+
         def _pace_score(wpm: float) -> float:
             if wpm <= 0:
                 return 0.0
@@ -567,29 +655,44 @@ async def _handle_session_end(ws: WebSocket, state: SessionState):
             if 80 <= wpm < 120 or 160 < wpm <= 200:
                 return 0.7
             return 0.4
+
         segs = state.completed_segments
-        delivery_score = (
-            sum(_pace_score(s.pace_wpm) for s in segs) / len(segs) if segs else 0.0
-        )
+        slides_presented = len(segs)
+        coverage_ratio = slides_presented / total_slides if total_slides > 0 else 1.0
+        raw_delivery = sum(_pace_score(s.pace_wpm) for s in segs) / slides_presented if segs else 0.0
+        delivery_score = round(raw_delivery * (0.5 + 0.5 * coverage_ratio), 2)
+        content_score  = round(raw_delivery * coverage_ratio, 2)
+        overall_score  = round(0.5 * delivery_score + 0.5 * content_score, 2)
+        if overall_score >= 0.85: overall_grade = "A"
+        elif overall_score >= 0.70: overall_grade = "B"
+        elif overall_score >= 0.55: overall_grade = "C"
+        elif overall_score >= 0.40: overall_grade = "D"
+        else: overall_grade = "F"
         report = SessionReport(
             session_id=state.session_id,
-            overall_grade="B" if delivery_score >= 0.7 else ("C" if delivery_score >= 0.5 else "D"),
-            delivery_score=round(delivery_score, 2),
-            content_score=0.0,   # requires Gemini coverage analysis
+            overall_grade=overall_grade,
+            overall_score=overall_score,
+            delivery_score=delivery_score,
+            content_score=content_score,
             qa_score=0.0,
+            slides_presented=slides_presented,
+            total_slides=total_slides,
             slide_scores=[
                 SlideScore(
                     slide_index=s.slide_index,
                     pace_wpm=s.pace_wpm,
                     filler_count=s.filler_count,
+                    filler_words=s.filler_words,
                     coverage_score=s.coverage_score,
                     feedback=s.feedback_text,
                 )
                 for s in segs
             ],
             qa_scores=[],
-            top_recommendations=["Gemini API unavailable — check your GEMINI_API_KEY and API access."],
+            top_recommendations=["Gemini API unavailable — check your API credentials."],
             total_duration_minutes=duration_minutes,
+            follow_up_stats=aggregate_follow_up_stats,
+            audience_profile=state.audience_profile,
         )
 
     await _update_session_status(state.session_id, SessionStatus.ended)
@@ -669,7 +772,18 @@ async def _generate_slide_feedback(ws: WebSocket, state: SessionState, slide_idx
         feedback_service.generate_slide_feedback,
         slide_text, transcript,
         metrics["pace_wpm"], metrics["filler_count"],
+        duration,
     )
+
+    # Merge per-slide guidelines check results into expression_summary so they
+    # are persisted to the DB and available when building the session report.
+    guidelines_flags = {
+        k: fb.get(k)
+        for k in ("so_what_present", "verbal_connector_present",
+                  "audience_engagement_present", "storytelling_present", "simplicity_score")
+        if fb.get(k) is not None
+    }
+    merged_summary = {**expression_summary, "guidelines": guidelines_flags} if guidelines_flags else expression_summary
 
     segment = SegmentAnalysis(
         session_id=state.session_id,
@@ -679,7 +793,7 @@ async def _generate_slide_feedback(ws: WebSocket, state: SessionState, slide_idx
         filler_count=metrics["filler_count"],
         filler_words=metrics["filler_words"],
         coverage_score=fb.get("coverage_score", 0.5),
-        expression_summary=expression_summary,
+        expression_summary=merged_summary,
         feedback_text=fb.get("overall", ""),
     )
     state.completed_segments.append(segment)
@@ -697,6 +811,12 @@ async def _generate_slide_feedback(ws: WebSocket, state: SessionState, slide_idx
             "delivery_note": fb.get("delivery_note", ""),
             "overall": fb.get("overall", ""),
             "expression_summary": expression_summary,
+            # Guidelines check indicators (all optional — falsy if Gemini didn't return them)
+            "so_what_present": fb.get("so_what_present", None),
+            "verbal_connector_present": fb.get("verbal_connector_present", None),
+            "audience_engagement_present": fb.get("audience_engagement_present", None),
+            "storytelling_present": fb.get("storytelling_present", None),
+            "simplicity_score": fb.get("simplicity_score", None),
         },
     })
 
@@ -705,25 +825,29 @@ async def _ask_next_question(ws: WebSocket, state: SessionState):
     if state.active_qa is None:
         return
 
-    q = state.active_qa.questions[state.qa_question_idx]
+    q_idx = state.qa_question_idx
+    q = state.active_qa.questions[q_idx]
     total = len(state.active_qa.questions)
 
-    # Generate TTS for the question
-    loop = asyncio.get_event_loop()
-    try:
-        audio_url = await loop.run_in_executor(
-            None,
-            tts_service.synthesize_question,
-            state.session_id, state.qa_question_idx, q.text,
-        )
-    except Exception as exc:
-        logger.warning("TTS failed for question: %s", exc)
-        audio_url = None
+    # Use pre-generated TTS if available; generate on-demand for dynamic follow-up questions
+    audio_url = state.qa_tts_urls.get(q_idx)
+    if audio_url is None:
+        loop = asyncio.get_event_loop()
+        try:
+            audio_url = await loop.run_in_executor(
+                None,
+                tts_service.synthesize_question,
+                state.session_id, q_idx, q.text,
+            )
+            state.qa_tts_urls[q_idx] = audio_url
+        except Exception as exc:
+            logger.warning("TTS on-demand failed for question %d: %s", q_idx, exc)
+            audio_url = None
 
     await ws.send_json({
         "type": "qa_question",
         "payload": {
-            "index": state.qa_question_idx,
+            "index": q_idx,
             "total": total,
             "text": q.text,
             "type": q.question_type.value,
@@ -737,12 +861,26 @@ async def _finish_qa(ws: WebSocket, state: SessionState):
         return
 
     qa = state.active_qa
-    scores = [q.score for q in qa.questions if q.score is not None]
+
+    # Only score root questions — follow-up scores would double-count the same topic
+    root_questions = [q for q in qa.questions if q.root_question_id is None]
+    scores = [q.score for q in root_questions if q.score is not None]
     avg_score = sum(scores) / len(scores) if scores else 0.0
+
+    # Compute follow-up stats
+    total_follow_ups = sum(q.follow_up_count for q in root_questions)
+    questions_needing_follow_up = sum(1 for q in root_questions if q.follow_up_count > 0)
+    questions_needing_max = sum(1 for q in root_questions if q.follow_up_count >= 2)
+    follow_up_stats = FollowUpStats(
+        total_follow_ups=total_follow_ups,
+        questions_needing_follow_up=questions_needing_follow_up,
+        questions_needing_max_follow_up=questions_needing_max,
+    )
 
     qa.status = QASessionStatus.completed
     state.completed_qa_sessions.append(qa)
     state.active_qa = None
+    state.qa_tts_urls = {}
     state.qa_transcript_start_slide = state.current_slide_index
 
     await _update_qa_session_status(qa.id, "completed")
@@ -754,6 +892,7 @@ async def _finish_qa(ws: WebSocket, state: SessionState):
         "payload": {
             "avg_score": round(avg_score, 2),
             "questions_count": len(scores),
+            "follow_up_stats": follow_up_stats.model_dump(),
         },
     })
 
@@ -791,6 +930,14 @@ async def _init_state(session_id: str) -> Optional[SessionState]:
         s = rows[0]
         state = SessionState(session_id=session_id)
         state.current_slide_index = s["current_slide_index"] or 0
+
+        # Load audience profile (column may be NULL for old sessions)
+        try:
+            profile_str = s["audience_profile"]
+            if profile_str:
+                state.audience_profile = AudienceProfile(**_json.loads(profile_str))
+        except Exception:
+            pass
 
         if s["slide_deck_id"]:
             deck_rows = await db.execute_fetchall(
@@ -862,12 +1009,14 @@ async def _save_qa_question(q: QAQuestion):
         await db.execute(
             """INSERT OR REPLACE INTO qa_questions
                (id, qa_session_id, question_index, text, question_type,
-                answer_transcript, score, feedback, follow_up_text, follow_up_answered)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                answer_transcript, score, feedback, follow_up_text, follow_up_answered,
+                follow_up_count, root_question_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 q.id, q.qa_session_id, q.question_index, q.text, q.question_type.value,
                 q.answer_transcript, q.score, q.feedback,
                 q.follow_up_text, int(q.follow_up_answered),
+                q.follow_up_count, q.root_question_id,
             ),
         )
         await db.commit()
@@ -877,3 +1026,32 @@ async def _update_qa_session_status(qa_id: str, status: str):
     async with get_db() as db:
         await db.execute("UPDATE qa_sessions SET status = ? WHERE id = ?", (status, qa_id))
         await db.commit()
+
+
+async def _update_session_audience_profile(session_id: str, profile_json: str):
+    async with get_db() as db:
+        await db.execute(
+            "UPDATE sessions SET audience_profile = ? WHERE id = ?",
+            (profile_json, session_id),
+        )
+        await db.commit()
+
+
+def _compute_follow_up_stats(qa_sessions: list) -> FollowUpStats:
+    """Aggregate follow-up statistics across all completed Q&A sessions."""
+    total = 0
+    needing = 0
+    needing_max = 0
+    for qa in qa_sessions:
+        root_questions = [q for q in qa.questions if q.root_question_id is None]
+        for rq in root_questions:
+            if rq.follow_up_count > 0:
+                needing += 1
+                total += rq.follow_up_count
+            if rq.follow_up_count >= 2:
+                needing_max += 1
+    return FollowUpStats(
+        total_follow_ups=total,
+        questions_needing_follow_up=needing,
+        questions_needing_max_follow_up=needing_max,
+    )

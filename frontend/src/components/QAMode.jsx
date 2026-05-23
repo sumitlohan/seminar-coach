@@ -8,7 +8,7 @@ const TYPE_COLOR = {
   clarification: 'badge-orange',
 }
 
-export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswering, onStartAnswer, answerTranscript }) {
+export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswering, onStartAnswer, answerTranscript, followUpFeedback, onDismissFollowUpFeedback }) {
   const audioRef = useRef(null)
   const [audioReady, setAudioReady] = useState(false)
   const [audioPlaying, setAudioPlaying] = useState(false)
@@ -20,7 +20,9 @@ export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswe
     onAnswerDone()
   }, [onAnswerDone])
 
-  // Auto-play question audio when a new question arrives
+  // Auto-play question audio when a new question arrives.
+  // The cleanup function stops any in-progress audio when the question changes
+  // or when the component unmounts (e.g. session ended).
   useEffect(() => {
     // New question → reset processing state
     setProcessingAnswer(false)
@@ -38,7 +40,21 @@ export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswe
     audio.onerror = () => setAudioReady(false)
     audio.load()
     // Auto-play after short delay
-    setTimeout(() => audio.play().catch(() => {}), 600)
+    const playTimer = setTimeout(() => audio.play().catch(() => {}), 600)
+
+    // Cleanup: stop audio when question changes or component unmounts
+    return () => {
+      clearTimeout(playTimer)
+      audio.pause()
+      audio.src = ''
+      audio.oncanplaythrough = null
+      audio.onplay = null
+      audio.onended = null
+      audio.onerror = null
+      if (audioRef.current === audio) {
+        audioRef.current = null
+      }
+    }
   }, [question?.audio_url])
 
   // When evaluation arrives, clear the processing spinner
@@ -47,16 +63,41 @@ export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswe
   }, [evaluation])
 
   if (qaComplete) {
+    const fu = qaComplete.follow_up_stats
     return (
       <div style={styles.complete}>
         <div style={styles.completeIcon}>✅</div>
-        <p style={{ fontWeight: 600, fontSize: 15 }}>Q&A Complete</p>
+        <p style={{ fontWeight: 600, fontSize: 15 }}>Q&amp;A Complete</p>
         <p style={{ color: 'var(--text2)', fontSize: 13 }}>
           {qaComplete.questions_count} question{qaComplete.questions_count !== 1 ? 's' : ''} ·{' '}
-          avg score <strong style={{ color: scoreColor(qaComplete.avg_score) }}>
+          avg score{' '}
+          <strong style={{ color: scoreColor(qaComplete.avg_score) }}>
             {Math.round(qaComplete.avg_score * 100)}%
           </strong>
         </p>
+        {fu && fu.total_follow_ups > 0 && (
+          <div style={{
+            marginTop: 8,
+            padding: '8px 12px',
+            background: fu.questions_needing_max_follow_up > 0
+              ? 'rgba(251,191,36,0.1)' : 'rgba(148,163,184,0.1)',
+            border: `1px solid ${fu.questions_needing_max_follow_up > 0 ? '#f59e0b' : 'var(--border)'}`,
+            borderRadius: 6,
+            fontSize: 12,
+            color: 'var(--text)',
+            textAlign: 'left',
+            width: '100%',
+          }}>
+            <strong>Follow-up summary:</strong>{' '}
+            {fu.total_follow_ups} follow-up{fu.total_follow_ups !== 1 ? 's' : ''} across{' '}
+            {fu.questions_needing_follow_up} question{fu.questions_needing_follow_up !== 1 ? 's' : ''}.
+            {fu.questions_needing_max_follow_up > 0 && (
+              <span style={{ color: '#d97706' }}>
+                {' '}{fu.questions_needing_max_follow_up} reached the max (2). Work on more complete initial answers.
+              </span>
+            )}
+          </div>
+        )}
         <p style={{ color: 'var(--text2)', fontSize: 12, marginTop: 8 }}>
           Continue presenting when ready.
         </p>
@@ -76,11 +117,29 @@ export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswe
   return (
     <div style={styles.container}>
       <div style={styles.header}>
-        <span style={styles.qaLabel}>Q&A Mode</span>
+        <span style={styles.qaLabel}>Q&amp;A Mode</span>
         <span style={{ color: 'var(--text2)', fontSize: 12 }}>
           Question {question.index + 1} of {question.total}
         </span>
       </div>
+
+      {/* Follow-up feedback banner — dismissible */}
+      {followUpFeedback && (
+        <div style={styles.followUpBanner}>
+          <div style={{ flex: 1 }}>
+            <strong style={{ fontSize: 12 }}>⚠ Follow-up needed</strong>
+            <p style={{ fontSize: 12, color: 'var(--text)', margin: '3px 0 0' }}>
+              {followUpFeedback.message}
+            </p>
+          </div>
+          <button
+            onClick={onDismissFollowUpFeedback}
+            style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text2)', fontSize: 16, padding: 0, lineHeight: 1, flexShrink: 0 }}
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       <div style={styles.questionCard}>
         <div style={styles.qTop}>
@@ -270,4 +329,15 @@ const styles = {
     textAlign: 'center',
   },
   completeIcon: { fontSize: 32 },
+  followUpBanner: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 10,
+    padding: '10px 12px',
+    background: 'rgba(251,191,36,0.1)',
+    border: '1px solid #f59e0b',
+    borderRadius: 8,
+    color: '#d97706',
+    lineHeight: 1.4,
+  },
 }

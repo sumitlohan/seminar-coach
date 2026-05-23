@@ -4,10 +4,11 @@
 
 An AI-powered seminar practice tool. The presenter speaks to their webcam while
 SeminarCoach watches: transcribing speech (local Whisper), analysing facial expressions
-(Gemini Vision), and generating post-slide delivery feedback (Gemini Flash). At any
-point the presenter can trigger a mock Q&A — Gemini generates questions, speaks them
-aloud via TTS, and evaluates the spoken answers. At the end a full session report is
-generated.
+(Gemini Vision), and generating post-slide delivery feedback (Gemini Flash) against
+professional delivery guidelines. At any point the presenter can trigger a mock Q&A —
+Gemini generates audience-calibrated, slide-depth-aware questions, speaks them aloud via
+TTS (pre-generated in parallel), and evaluates spoken answers with per-question follow-up
+limits. At the end a full session report with 11-dimension evaluation scores is generated.
 
 ---
 
@@ -36,12 +37,17 @@ Browser (React/Vite)
 │
 │   WebSocket  /ws/{session_id}       ← single persistent connection per session
 │   │  client → server events:
-│   │     session_start   audio_chunk   video_frame
-│   │     slide_advance   qa_trigger    answer_done   session_end
+│   │     session_start (+ audience_profile in payload)
+│   │     audio_chunk (+ source:"answer" tag for Q&A audio)
+│   │     video_frame   slide_advance   qa_trigger
+│   │     answer_done   session_end
 │   │  server → client events:
 │   │     status_update   transcript_update  expression_update
-│   │     slide_feedback  qa_question        qa_evaluation
-│   │     qa_complete     session_report     error
+│   │     slide_feedback (+ guidelines_check fields)
+│   │     qa_question     qa_evaluation      qa_followup_feedback
+│   │     qa_complete (+ follow_up_stats)
+│   │     session_report (+ dimension_scores, audience_profile, follow_up_stats)
+│   │     error
 │   │
 │   HTTP  GET /slides/{deck_id}/slide_N.png  → slide images (nginx → backend static)
 │   HTTP  GET /audio/{session_id}/qN.wav    → TTS audio (nginx → backend static)
@@ -107,8 +113,10 @@ Browser: opens WebSocket at ws://host/ws/{session_id}
     SELECT slides_json FROM slide_decks WHERE id = ?
     Build SessionState(session_id, slide_deck_slides=[SlideInfo...])
 
-Browser sends: {"type": "session_start", "session_id": "..."}
+Browser sends: {"type": "session_start", "session_id": "...",
+                "payload": {"audience_profile": {audience_type, technical_level, context}}}
   server: _handle_session_start()
+    Parse audience_profile → store in SessionState + UPDATE sessions SET audience_profile=...
     UPDATE sessions SET status='presenting', started_at=now
     send: {"type": "status_update", "payload": {"status": "presenting"}}
 ```
@@ -172,15 +180,22 @@ Browser sends: {"type": "qa_trigger"}
     Collect transcripts for all slides since last Q&A
     send: {"type": "status_update", "payload": {"status": "qa_active"}}
 
-    qa_engine.generate_questions(qa_id, combined_transcript, slide_texts)
-      → Gemini Flash → JSON array of 4-5 questions [{text, type, expected_key_points}]
+    qa_engine.generate_questions(
+        qa_id, combined_transcript, slide_texts,
+        slide_index, total_slides, audience_profile)
+      → Determines slide phase (intro/core/deep/conclusion) from fraction covered
+      → Builds audience-calibrated system prompt
+      → Gemini Flash → JSON array (2-5 questions, depth matched to phase)
+      → JSON retry on parse failure (up to 3 attempts)
 
     INSERT INTO qa_sessions (id, session_id, trigger_slide_index, ...)
 
+    Pre-generate TTS for ALL questions in parallel:
+      asyncio.gather(*[run_in_executor(tts.synthesize_question, ...) for q in questions])
+      → state.qa_tts_urls = {0: "/audio/.../q00.wav", 1: ..., ...}
+
     _ask_next_question(q[0])
-      tts_service.synthesize_question(session_id, idx, question_text)
-        → Gemini TTS → PCM bytes → WAV file at /app/data/audio/{session_id}/qN.wav
-        → returns URL path string
+      audio_url = state.qa_tts_urls[idx]  ← instant from cache (no wait)
       send: {"type": "qa_question", "payload": {index, total, text, type, audio_url}}
 
     [Browser autoplays WAV, user clicks "Start Answering"]
@@ -198,15 +213,23 @@ Browser sends: {"type": "qa_trigger"}
         INSERT OR REPLACE INTO qa_questions (score, feedback, ...)
         send: {"type": "qa_evaluation", "payload": {score, feedback, follow_up, hint}}
 
-        if follow_up exists AND score < 0.8:
-          inject follow-up as a new question in the queue
-        
+        if follow_up AND score < 0.8 AND question.type != clarification
+           AND root_q.follow_up_count < 2:
+          root_q.follow_up_count += 1
+          inject follow-up as new QAQuestion(root_question_id=root_q.id, type=clarification)
+          if root_q.follow_up_count == 2:  ← reached the max
+            send: {"type": "qa_followup_feedback",
+                   "payload": {root_question, follow_up_count, message}}
+
         qa_question_idx++
-        if more questions: _ask_next_question()
+        if more questions: _ask_next_question()  ← uses cached TTS URL
         else: _finish_qa()
+          Compute follow_up_stats (total_follow_ups, questions_needing_follow_up,
+                                   questions_needing_max_follow_up)
           UPDATE qa_sessions SET status='completed'
           UPDATE sessions SET status='presenting'
-          send: {"type": "qa_complete", "payload": {avg_score, questions_count}}
+          send: {"type": "qa_complete",
+                 "payload": {avg_score, questions_count, follow_up_stats}}
 ```
 
 ---
@@ -219,11 +242,18 @@ Browser sends: {"type": "session_end"}
     _flush_audio_to_transcript()
     _generate_slide_feedback(current_slide)  ← final slide
 
+    Aggregate expression data from all completed_segments.expression_summary
+      → dominant expression, positive/nervous %, avg eye contact %
+
     feedback_service.generate_session_report(
-        session_id, completed_segments, completed_qa_sessions, duration_minutes)
-      → Gemini Flash → JSON {overall_grade, delivery_score, content_score, qa_score,
-                              top_recommendations, summary}
-      → builds SessionReport with per-slide SlideScore + per-question QAScore
+        session_id, completed_segments, completed_qa_sessions, duration_minutes,
+        audience_profile, follow_up_stats)
+      → Builds prompt with: expression summary, audience note, per-slide metrics,
+        Q&A summaries (root questions only, with follow_up_count)
+      → Gemini Flash → JSON {overall_grade, delivery/content/qa_score,
+                              dimension_scores (11 fields), top_recommendations, summary}
+      → builds SessionReport with SlideScore + QAScore (root only, with follow_up_count)
+        + DimensionScores + FollowUpStats + AudienceProfile
 
     UPDATE sessions SET status='ended', ended_at=now
     send: {"type": "session_report", "payload": SessionReport}
@@ -234,19 +264,20 @@ Browser sends: {"type": "session_end"}
 
 ## AI model usage
 
-| Task | Model | When |
-|---|---|---|
-| Expression analysis | `gemini-2.5-flash` (Vision) | Every 3rd video frame (~15s) |
-| Presentation transcription | `faster-whisper small` (local) | Every 10s during presentation + answer |
-| Post-slide feedback | `gemini-2.5-flash` | On every slide advance |
-| Q&A question generation | `gemini-2.5-flash` | On qa_trigger |
-| Q&A TTS (voice question) | `gemini-2.5-flash-preview-tts` | Per question |
-| Answer transcription | `faster-whisper small` (local) | On answer_done |
-| Answer evaluation | `gemini-2.5-flash` | On answer_done |
-| Session report | `gemini-2.5-flash` | On session_end |
+| Task | Model | When | New in v2 |
+|---|---|---|---|
+| Expression analysis | `gemini-2.5-flash` (Vision) | Every 3rd video frame (~15s) | — |
+| Presentation transcription | `faster-whisper small` (local) | Every ~5s during presentation | — |
+| Post-slide feedback (incl. guidelines check) | `gemini-2.5-flash` | On every slide advance | guidelines check fields |
+| Q&A question generation | `gemini-2.5-flash` | On qa_trigger | slide-phase + audience-calibrated |
+| Q&A TTS pre-generation | `gemini-2.5-flash-preview-tts` | Parallel batch after question gen | parallel asyncio.gather |
+| Answer transcription | `faster-whisper small` (local) | On answer_done | — |
+| Answer evaluation | `gemini-2.5-flash` | On answer_done | JSON retry; per-root follow-up limit |
+| Session report (incl. dimension scores) | `gemini-2.5-flash` | On session_end | dimension_scores (11 fields) |
 
-Fallback chain for LLM calls: `gemini-2.5-flash → gemini-2.0-flash-lite → gemini-2.0-flash`
-(applied automatically on 429 quota errors or 5xx server errors with 5s/15s/30s backoff).
+**Auth:** Vertex AI service account (`GOOGLE_CREDENTIALS_BASE64`) preferred over API key.
+Fallback chain for LLM calls: `gemini-2.5-flash → gemini-2.0-flash → gemini-1.5-flash`
+(429 quota / 5xx server errors; 5s/15s/30s backoff; JSON parse failure retries 3×).
 
 ---
 

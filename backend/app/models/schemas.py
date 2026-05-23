@@ -33,6 +33,28 @@ class QuestionType(str, Enum):
     clarification = "clarification"
 
 
+# ── Audience profile ──────────────────────────────────────────────────────────
+
+class AudienceType(str, Enum):
+    ug_early    = "1st-2nd yr UG"        # beginners
+    ug_late     = "3rd-4th yr UG"        # intermediate
+    postgrad    = "Postgrad / Research"   # advanced
+    professional = "Industry Professional" # applied / advanced
+    mixed       = "Mixed"                 # default safe choice
+
+
+class TechnicalLevel(str, Enum):
+    beginner     = "Beginner"
+    intermediate = "Intermediate"
+    advanced     = "Advanced"
+
+
+class AudienceProfile(BaseModel):
+    audience_type:   AudienceType   = AudienceType.mixed
+    technical_level: TechnicalLevel = TechnicalLevel.intermediate
+    context: str = ""   # free-text, max ~200 chars; e.g. "Know Python, new to ML"
+
+
 # ── Slide models ──────────────────────────────────────────────────────────────
 
 class SlideInfo(BaseModel):
@@ -57,6 +79,7 @@ class Session(BaseModel):
     status: SessionStatus = SessionStatus.idle
     slide_deck_id: Optional[str] = None
     current_slide_index: int = 0
+    audience_profile: Optional[AudienceProfile] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     started_at: Optional[datetime] = None
     ended_at: Optional[datetime] = None
@@ -112,8 +135,11 @@ class QAQuestion(BaseModel):
     answer_transcript: Optional[str] = None
     score: Optional[float] = None
     feedback: Optional[str] = None
-    follow_up_text: Optional[str] = None
+    follow_up_text: Optional[str] = None   # repurposed: stores expected_key_points as JSON during eval
     follow_up_answered: bool = False
+    # Follow-up tracking (in-memory; the root question owns the counter)
+    follow_up_count: int = 0               # # follow-ups spawned FROM this question (root only)
+    root_question_id: Optional[str] = None # None → this IS a root question
 
 
 class QASession(BaseModel):
@@ -144,6 +170,7 @@ class WSEventType(str, Enum):
     qa_question = "qa_question"
     qa_evaluation = "qa_evaluation"
     qa_complete = "qa_complete"
+    qa_followup_feedback = "qa_followup_feedback"  # emitted when 2nd follow-up is reached
     session_report = "session_report"
     error = "error"
     status_update = "status_update"
@@ -157,12 +184,47 @@ class WSMessage(BaseModel):
     payload: Optional[dict] = None
 
 
+# ── Follow-up statistics ──────────────────────────────────────────────────────
+
+class FollowUpStats(BaseModel):
+    total_follow_ups: int = 0
+    questions_needing_follow_up: int = 0     # root questions that had ≥1 follow-up
+    questions_needing_max_follow_up: int = 0  # root questions that hit the 2-follow-up cap
+
+
+# ── Dimension scores (guidelines-based evaluation) ───────────────────────────
+
+class DimensionScores(BaseModel):
+    """
+    11-dimension evaluation map aligned to the SeminarCoach delivery guidelines.
+
+    Technical:  clarity, pace_flow, vocabulary, simplicity
+    Presence:   energy, confidence, body_language, professionalism
+    Engagement: interaction_ability, use_of_pauses, qa_handling
+    """
+    # Technical
+    clarity: float = 0.0
+    pace_flow: float = 0.0
+    vocabulary: float = 0.0
+    simplicity: float = 0.0
+    # Presence
+    energy: float = 0.0
+    confidence: float = 0.0
+    body_language: float = 0.0
+    professionalism: float = 0.0
+    # Engagement
+    interaction_ability: float = 0.0
+    use_of_pauses: float = 0.0
+    qa_handling: float = 0.0
+
+
 # ── Session report ────────────────────────────────────────────────────────────
 
 class SlideScore(BaseModel):
     slide_index: int
     pace_wpm: float
     filler_count: int
+    filler_words: list[str] = Field(default_factory=list)
     coverage_score: float
     feedback: str
 
@@ -172,15 +234,22 @@ class QAScore(BaseModel):
     question_type: str
     score: float
     feedback: str
+    follow_up_count: int = 0
 
 
 class SessionReport(BaseModel):
     session_id: str
     overall_grade: str
+    overall_score: float = 0.0          # 0.0–1.0 composite; derived strictly in backend
     delivery_score: float
     content_score: float
     qa_score: float
+    slides_presented: int = 0           # how many slides the presenter actually covered
+    total_slides: int = 0               # full deck size (for coverage context)
     slide_scores: list[SlideScore]
     qa_scores: list[QAScore]
     top_recommendations: list[str]
     total_duration_minutes: float
+    follow_up_stats: Optional[FollowUpStats] = None
+    audience_profile: Optional[AudienceProfile] = None
+    dimension_scores: Optional[DimensionScores] = None

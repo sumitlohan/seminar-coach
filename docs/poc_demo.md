@@ -5,7 +5,7 @@ Follow each step in order.
 
 **Prerequisites:**
 - Docker running (Colima or Docker Desktop)
-- `GEMINI_API_KEY` set in `.env`
+- `GOOGLE_CREDENTIALS_BASE64` (Vertex AI service account) **or** `GEMINI_API_KEY` set in `.env`
 - A PDF of your slides (export your PPTX as PDF)
 
 ---
@@ -93,6 +93,20 @@ The browser then displays them from `/slides/{deck_id}/slide_N.png`.
 
 ---
 
+## Step 3b — Set audience profile (new)
+
+After slides load, a small panel appears: **"Who are you presenting to?"**
+
+Pick:
+- **Audience type** — 1st–2nd UG / 3rd–4th UG / Postgrad / Professional / Mixed
+- **Technical level** — Beginner / Intermediate / Advanced
+- **Optional context** — e.g. "Know Python, new to ML" (max 200 chars)
+
+This calibrates Q&A question vocabulary and depth. Defaults to Mixed / Intermediate if
+you skip it.
+
+---
+
 ## Step 4 — Start the session
 
 In the browser:
@@ -122,8 +136,14 @@ The backend immediately:
 2. Calls Gemini for a **post-slide feedback card** showing:
    - WPM pace (ideal 120–160)
    - Filler word count
-   - Coverage score (0–1)
-   - Delivery note + actionable suggestion
+   - Coverage score (0–1) and coverage note
+   - Delivery note (pace + pauses)
+   - One actionable improvement tip
+   - **Guidelines check pills** (green ✓ / red ✗):
+     - **"So What?"** — did you connect the concept to real-world value?
+     - **Connector** — did you use a verbal bridge from the previous slide?
+     - **Engagement** — did you ask a rhetorical/anticipatory question?
+     - **Story** — did you use a personal example or narrative?
 
 Repeat for each slide.
 
@@ -135,8 +155,13 @@ Click **❓ Take Questions** in the top bar.
 
 The backend:
 1. Collects all transcript text since the last Q&A (or session start)
-2. Calls Gemini to generate 4–5 questions (factual / conceptual / application / critical / clarification mix)
-3. Speaks the first question aloud via Gemini TTS
+2. Generates **audience-calibrated, slide-position-aware** questions:
+   - Intro slides (0–20%) → 2–3 simple factual/clarification questions
+   - Core slides (20–70%) → 3–4 conceptual/application questions
+   - Deep slides (70–90%) → 4–5 critical/application questions
+   - Conclusion (90–100%) → 2–3 synthesis questions
+3. Pre-generates TTS audio for **all questions in parallel** (no wait between questions)
+4. Speaks the first question aloud automatically
 
 In the browser, the Q&A panel appears with:
 - Question text + type badge
@@ -148,13 +173,18 @@ To answer:
 3. Click **✓ Done Answering**
 
 Whisper transcribes the answer, Gemini evaluates it and shows:
+- Your transcribed answer (shown in the evaluation card)
 - Score (0–1)
 - Specific feedback
-- Follow-up question (if your answer was partial/vague)
-- Model answer hint (if score < 0.5)
+- Follow-up question if answer was vague/partial (score < 0.8)
+- Model answer hint if score < 0.5
 
-The next question loads automatically. After all questions are answered, status
-returns to **Presenting**.
+**Follow-up limit:** Each original question allows at most **2 follow-up questions**.
+When the 2nd follow-up is queued, a **⚠ banner** appears reminding you to give more
+complete initial answers.
+
+After all questions are answered, Q&A shows a **follow-up summary** (total follow-ups,
+how many questions hit the 2-follow-up limit). Status returns to **Presenting**.
 
 ---
 
@@ -167,9 +197,15 @@ The backend:
 2. Calls Gemini to produce a **Session Report** covering:
    - Overall grade (A–F)
    - Delivery score, content score, Q&A score
+   - **11-dimension evaluation** against delivery guidelines:
+     - Technical: Clarity, Pace & Flow, Vocabulary, Simplicity
+     - Presence: Energy, Confidence, Body Language, Professionalism
+     - Engagement: Interaction Ability, Use of Pauses, Q&A Handling
    - Top 3 actionable recommendations
    - Per-slide breakdown (pace, fillers, coverage, feedback)
-   - Q&A scorecard with per-question scores
+   - Q&A scorecard with per-question scores + follow-up counts
+   - Follow-up summary (total follow-ups, questions reaching the cap)
+   - Audience profile context card (if set)
 
 The browser switches to the report view. Click **New Session** to start over.
 
@@ -180,15 +216,19 @@ The browser switches to the report view. Click **New Session** to start over.
 | Capability | Where to see it |
 |---|---|
 | Live transcript from microphone | Feedback panel, right column |
-| Facial expression analysis | Expression bar below the camera feed |
-| Post-slide delivery feedback | Feedback card that appears on each slide advance |
-| AI Q&A question generation | Q&A panel after clicking Take Questions |
-| TTS voice questions | Audio plays automatically in Q&A panel |
-| Answer evaluation with scoring | Evaluation card after Done Answering |
-| Follow-up cross-questioning | Appears automatically when score < 0.8 |
+| Facial expression + eye contact analysis | Expression bar below the camera feed |
+| Post-slide delivery feedback (pace, fillers, coverage) | Feedback card on each slide advance |
+| Guidelines check pills (So What? / Connector / Engagement / Story) | Feedback card after each slide |
+| Audience-calibrated, slide-depth-aware Q&A generation | Q&A panel after clicking Take Questions |
+| Parallel TTS pre-generation (no wait between questions) | Instant audio on each question |
+| Answer transcript shown in evaluation card | Q&A eval card after Done Answering |
+| Per-question follow-up limit (max 2) + feedback banner | ⚠ banner when 2nd follow-up is queued |
+| Follow-up stats summary | Q&A complete card + session report |
+| 11-dimension evaluation (Technical / Presence / Engagement) | Evaluation Dimensions section of report |
+| Audience profile context in report | Session Context card in report |
 | Full session report with grade | Report view after End Session |
 | Slide PNG rendering from PDF | Slide viewer, left column |
-| Runs fully local via Docker | No cloud accounts beyond Gemini API key |
+| Runs fully local via Docker | No cloud accounts beyond Vertex AI credentials |
 
 ---
 
