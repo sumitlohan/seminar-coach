@@ -235,6 +235,7 @@ class QAScore(BaseModel):
     score: float
     feedback: str
     follow_up_count: int = 0
+    is_follow_up: bool = False       # True → this is a follow-up question (indented in report)
 
 
 class SessionReport(BaseModel):

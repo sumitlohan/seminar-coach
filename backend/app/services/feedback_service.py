@@ -28,6 +28,70 @@ _RETRY_DELAYS = (5, 15, 30)
 
 _FILLER_WORDS = {"um", "uh", "like", "basically", "literally", "right", "you know", "so", "actually", "honestly"}
 
+# Human-readable labels for the 11 evaluation dimensions (used when building recommendations)
+_DIM_LABELS: dict[str, str] = {
+    "clarity":            "Clarity",
+    "pace_flow":          "Pace & Flow",
+    "vocabulary":         "Vocabulary",
+    "simplicity":         "Simplicity",
+    "energy":             "Energy",
+    "confidence":         "Confidence",
+    "body_language":      "Body Language",
+    "professionalism":    "Professionalism",
+    "interaction_ability": "Interaction Ability",
+    "use_of_pauses":      "Use of Pauses",
+    "qa_handling":        "Q&A Handling",
+}
+
+# Guaranteed fallback recommendations (used when Gemini returns null for a weak dimension)
+# All are specific, actionable, and rooted in the delivery guidelines.
+_DIM_FALLBACK: dict[str, str] = {
+    "clarity": (
+        "Structure every explanation as: What → Why → How. Before presenting, "
+        "distil each slide's main idea into 1-2 sentences and rehearse them out loud."
+    ),
+    "pace_flow": (
+        "Target 120-160 WPM and bridge every slide transition with a verbal connector — "
+        "e.g. 'Now that we understand X, let's see how Y builds on it…'"
+    ),
+    "vocabulary": (
+        "Define technical terms immediately on first use. List all jargon before your session "
+        "and prepare a plain-language definition for each one."
+    ),
+    "simplicity": (
+        "Use an analogy for every complex concept. Ask yourself: could a complete beginner follow this? "
+        "If not, add a real-world comparison before diving into the technical detail."
+    ),
+    "energy": (
+        "Actively vary your pitch and volume — raise your voice on key insights, slow down on critical "
+        "points. Avoid reading notes in a flat monotone; modulate like you're telling a story."
+    ),
+    "confidence": (
+        "Rehearse the session out loud at least twice. Replace every filler word (um, uh, like) with "
+        "a deliberate 1-second pause — silence sounds authoritative, fillers sound unprepared."
+    ),
+    "body_language": (
+        "Look directly into the webcam, not at the screen. Position your speaker notes as close to "
+        "the camera as possible and use natural hand gestures to emphasise key points."
+    ),
+    "professionalism": (
+        "Keep every answer strictly within the educational topic. For off-topic or career questions, "
+        "say 'That's outside today's scope — let's refocus on…' and pivot back immediately."
+    ),
+    "interaction_ability": (
+        "After every key concept, explicitly connect it to real-world value: 'So what does this mean "
+        "for you in a job interview? In production systems?' Make this a habit on every single slide."
+    ),
+    "use_of_pauses": (
+        "Insert a deliberate 2-second pause after each key concept before moving on. "
+        "This gives the audience time to absorb the idea and prevents the session feeling rushed."
+    ),
+    "qa_handling": (
+        "Prepare at least 5 anticipated questions before the session. When you don't know an answer, "
+        "say 'Great question — I'll follow up on that' rather than guessing or admitting ignorance."
+    ),
+}
+
 _SLIDE_FEEDBACK_SYSTEM = """You are a strict seminar coach evaluating one slide of a presentation.
 Given: slide text (source material), presenter transcript, pace (WPM), filler count, time spent.
 
@@ -108,44 +172,41 @@ SCORING RULES:
 - If filler words exceeded 10 total, confidence is penalized (cap at 0.6).
 - If incomplete deck coverage was noted in the data, delivery_score and content_score must reflect that.
 
-RECOMMENDATIONS RULE — this is critical:
-- Write ONE specific, actionable recommendation for EVERY dimension that scored below 0.60.
-- Sort recommendations by score ascending (most critical weak spot first).
-- Do NOT cap at 3. If 7 dimensions are weak, write 7 recommendations.
-- Every recommendation MUST:
-  a) Name the dimension it addresses (e.g. "Q&A Handling — ")
-  b) Describe the specific problem observed (e.g. "answers were incomplete and vague")
-  c) Give a concrete technique from the delivery guidelines to fix it
-     (e.g. "Prepare 5 anticipated questions before each session. When you don't know an answer, say
-      'Great question — let me follow up on that' rather than guessing.")
-- Do NOT write generic advice like "practice more", "keep up the good work", or "improve your delivery".
-- Dimensions ≥ 0.60 do NOT need a recommendation.
+DIMENSION RECOMMENDATIONS — fill ALL 11 keys in dimension_recommendations:
+- For each dimension scoring < 0.60: write the specific problem you observed AND a concrete fix.
+  Do NOT name the dimension in the text (the key already names it).
+  Do NOT say "practice more" or give generic advice. Be specific to what happened in this session.
+- For each dimension scoring >= 0.60: set its value to null.
+- You MUST provide all 11 keys — do not skip any.
 
 SUMMARY RULE:
-- Be specific and honest. Name the strongest and weakest dimensions by name.
-- Identify the key pattern (e.g. "rushes through content without elaborating", "no So What? framing").
-- 3-4 sentences.
+- Name the strongest dimension and the weakest dimension explicitly.
+- Identify the key recurring pattern (e.g. "rushed through content without elaborating the concepts").
+- 3-4 specific, honest sentences. No generic praise.
 
-Return ONLY a JSON object:
+Return ONLY a JSON object (no markdown fences):
 {
   "delivery_score": 0.0-1.0,
-  "content_score": 0.0-1.0,
   "qa_score": 0.0-1.0,
   "dimension_scores": {
-    "clarity": 0.0-1.0,
-    "pace_flow": 0.0-1.0,
-    "vocabulary": 0.0-1.0,
-    "simplicity": 0.0-1.0,
-    "energy": 0.0-1.0,
-    "confidence": 0.0-1.0,
-    "body_language": 0.0-1.0,
-    "professionalism": 0.0-1.0,
-    "interaction_ability": 0.0-1.0,
-    "use_of_pauses": 0.0-1.0,
-    "qa_handling": 0.0-1.0
+    "clarity": 0.0-1.0, "pace_flow": 0.0-1.0, "vocabulary": 0.0-1.0, "simplicity": 0.0-1.0,
+    "energy": 0.0-1.0, "confidence": 0.0-1.0, "body_language": 0.0-1.0, "professionalism": 0.0-1.0,
+    "interaction_ability": 0.0-1.0, "use_of_pauses": 0.0-1.0, "qa_handling": 0.0-1.0
   },
-  "top_recommendations": ["Dimension — problem observed. Specific technique to fix it.", "..."],
-  "summary": "3-4 specific, honest sentences naming strengths and key weaknesses"
+  "dimension_recommendations": {
+    "clarity": "problem + fix OR null",
+    "pace_flow": "problem + fix OR null",
+    "vocabulary": "problem + fix OR null",
+    "simplicity": "problem + fix OR null",
+    "energy": "problem + fix OR null",
+    "confidence": "problem + fix OR null",
+    "body_language": "problem + fix OR null",
+    "professionalism": "problem + fix OR null",
+    "interaction_ability": "problem + fix OR null",
+    "use_of_pauses": "problem + fix OR null",
+    "qa_handling": "problem + fix OR null"
+  },
+  "summary": "3-4 specific sentences naming strongest dimension, weakest dimension, and key pattern"
 }"""
 
 
@@ -342,15 +403,6 @@ class FeedbackService:
                 guidelines_note += f"\n  Avg simplicity score: {avg_simp}%"
             guidelines_note += "\n"
 
-        qa_summaries = []
-        for qa in qa_sessions:
-            for q in qa.questions:
-                if q.score is not None and q.root_question_id is None:
-                    fu_note = f", needed {q.follow_up_count} follow-up(s)" if q.follow_up_count else ""
-                    qa_summaries.append(
-                        f"Q: {q.text[:80]} | score={q.score:.2f}{fu_note} | {q.feedback or ''}"
-                    )
-
         audience_note = ""
         if audience_profile:
             audience_note = (
@@ -359,6 +411,17 @@ class FeedbackService:
                 + (f", context: {audience_profile.context}" if audience_profile.context else "")
                 + ". Calibrate vocabulary and simplicity scores accordingly.\n"
             )
+
+        # Build Q&A summary for Gemini: include ALL answered questions (root + follow-ups)
+        qa_summaries: list[str] = []
+        for qa in qa_sessions:
+            for q in qa.questions:
+                if q.score is not None:
+                    fu_note = f", needed {q.follow_up_count} follow-up(s)" if q.follow_up_count else ""
+                    fu_label = "(follow-up) " if q.root_question_id is not None else ""
+                    qa_summaries.append(
+                        f"{fu_label}Q: {q.text[:80]} | score={q.score:.2f}{fu_note} | {q.feedback or ''}"
+                    )
 
         prompt = (
             f"Session duration: {total_duration_minutes:.1f} minutes\n"
@@ -369,19 +432,12 @@ class FeedbackService:
             + filler_note
             + f"\nPer-slide performance ({slides_presented} slide(s) presented):\n"
             + "\n".join(slide_summaries) + "\n\n"
-            + f"Q&A performance:\n"
+            + "Q&A performance:\n"
             + ("\n".join(qa_summaries) if qa_summaries else "No Q&A conducted")
-            + "\n\nGenerate the strict coaching report. Requirements:\n"
-            "1. ALL 11 dimension_scores must be present.\n"
-            "2. Use expression analysis + guidelines compliance data to score body_language, "
-            "energy, confidence, interaction_ability, use_of_pauses accurately.\n"
-            "3. top_recommendations MUST address the 3 lowest-scoring dimensions with specific, "
-            "actionable advice referencing the delivery guidelines (verbal connectors, So What? "
-            "framing, strategic pauses, etc.). No generic advice.\n"
-            "4. Apply deck coverage penalty to delivery_score and content_score.\n"
+            + "\n\nGenerate the strict coaching report following all rules in the system prompt exactly."
         )
 
-        raw = self._call_gemini(prompt, _REPORT_SYSTEM, temperature=0.3, max_tokens=1200)
+        raw = self._call_gemini(prompt, _REPORT_SYSTEM, temperature=0.3, max_tokens=1500)
         raw = self._strip_fences(raw)
 
         try:
@@ -390,17 +446,13 @@ class FeedbackService:
             logger.warning("FeedbackService: failed to parse session report JSON — using stub")
             data = {
                 "delivery_score": 0.5,
-                "content_score": 0.5,
                 "qa_score": 0.0,
                 "dimension_scores": {},
-                "top_recommendations": [
-                    "Add verbal connectors between every slide to bridge concepts clearly.",
-                    "Use 'So What?' framing — explicitly connect each concept to job interviews or real-world use.",
-                    "Insert strategic pauses after key points so students have time to absorb the material.",
-                ],
+                "dimension_recommendations": {},
                 "summary": "Session data was collected but the AI report could not be generated.",
             }
 
+        # ── Slide scores ──────────────────────────────────────────────────────
         slide_scores = [
             SlideScore(
                 slide_index=s.slide_index,
@@ -413,22 +465,23 @@ class FeedbackService:
             for s in segments
         ]
 
-        # Only include root questions in qa_scores; follow-ups are detail noise
+        # ── Q&A scores: include ALL answered questions (root + follow-ups) ────
+        # This gives the presenter the full picture of every exchange, not just root questions.
         qa_scores = []
         for qa in qa_sessions:
             for q in qa.questions:
-                if q.score is not None and q.root_question_id is None:
+                if q.score is not None:
                     qa_scores.append(QAScore(
                         question=q.text,
                         question_type=q.question_type.value,
                         score=q.score,
                         feedback=q.feedback or "",
                         follow_up_count=q.follow_up_count,
+                        is_follow_up=q.root_question_id is not None,
                     ))
 
         # ── Dimension scores ──────────────────────────────────────────────────
-        # Always return a DimensionScores object (never None) so the frontend
-        # always has a panel to render — all-zero scores show "Needs focus".
+        # Always return a DimensionScores object (never None).
         dim_data = data.get("dimension_scores") or {}
         dimension_scores = DimensionScores(
             clarity=float(dim_data.get("clarity", 0.0)),
@@ -444,25 +497,69 @@ class FeedbackService:
             qa_handling=float(dim_data.get("qa_handling", 0.0)),
         )
 
-        # ── Apply slide-coverage penalty to delivery & content scores ─────────
-        # Content: you cannot score well on slides you never presented.
-        # Delivery: partially penalized — how you presented matters, but not finishing is a miss.
-        raw_delivery = float(data.get("delivery_score", 0.5))
-        raw_content  = float(data.get("content_score",  0.5))
-        delivery_score = round(raw_delivery * (0.5 + 0.5 * slide_coverage_ratio), 2)
-        content_score  = round(raw_content  * slide_coverage_ratio, 2)
-        qa_score_val   = float(data.get("qa_score", 0.0)) if qa_scores else 0.0
+        # ── Recommendations: enforce in Python — one per weak dimension ────────
+        # We build from Gemini's dimension_recommendations dict, using hardcoded
+        # fallbacks for any dimension where Gemini returned null/missing.
+        # Sorted by score ascending so the most critical issues appear first.
+        dim_score_map: dict[str, float] = {
+            "clarity":            dimension_scores.clarity,
+            "pace_flow":          dimension_scores.pace_flow,
+            "vocabulary":         dimension_scores.vocabulary,
+            "simplicity":         dimension_scores.simplicity,
+            "energy":             dimension_scores.energy,
+            "confidence":         dimension_scores.confidence,
+            "body_language":      dimension_scores.body_language,
+            "professionalism":    dimension_scores.professionalism,
+            "interaction_ability": dimension_scores.interaction_ability,
+            "use_of_pauses":      dimension_scores.use_of_pauses,
+            "qa_handling":        dimension_scores.qa_handling,
+        }
+        gemini_recs = data.get("dimension_recommendations") or {}
+        rec_entries: list[tuple[float, str]] = []  # (score, text)
+        for key, label in _DIM_LABELS.items():
+            score_val = dim_score_map.get(key, 0.0)
+            if score_val < 0.60:
+                raw_rec = gemini_recs.get(key)
+                # Accept Gemini's recommendation only when non-empty and non-null
+                if raw_rec and str(raw_rec).lower() not in ("null", "none", ""):
+                    rec_text = f"{label} — {raw_rec}"
+                else:
+                    rec_text = f"{label} — {_DIM_FALLBACK[key]}"
+                rec_entries.append((score_val, rec_text))
+        # Sort by score ascending (most critical first)
+        rec_entries.sort(key=lambda x: x[0])
+        top_recommendations = [r[1] for r in rec_entries]
 
-        # ── Overall score: weighted composite, strictly derived in code ────────
-        # Weights: delivery 40%, content 40%, Q&A 20% (or 50/50 with no Q&A)
-        if qa_scores:
+        # ── Delivery score: from Gemini, penalized by slide coverage ──────────
+        raw_delivery = float(data.get("delivery_score", 0.5))
+        delivery_score = round(raw_delivery * (0.5 + 0.5 * slide_coverage_ratio), 2)
+
+        # ── Content score: deterministic from per-slide coverage depth ────────
+        # avg_coverage reflects HOW DEEPLY slides were explained (per _SLIDE_FEEDBACK_SYSTEM).
+        # slide_coverage_ratio penalizes for not completing the deck.
+        if segments:
+            avg_coverage = sum(s.coverage_score for s in segments) / len(segments)
+            content_score = round(avg_coverage * slide_coverage_ratio, 2)
+        else:
+            content_score = 0.0
+
+        # ── Q&A score: only root questions count toward the overall Q&A score ──
+        root_qa_scores = [q.score for q in qa_scores if not q.is_follow_up]
+        qa_score_val = (
+            float(data.get("qa_score", 0.0))
+            if root_qa_scores
+            else 0.0
+        )
+
+        # ── Overall score: weighted composite ────────────────────────────────
+        if root_qa_scores:
             overall_score = round(
                 0.40 * delivery_score + 0.40 * content_score + 0.20 * qa_score_val, 2
             )
         else:
             overall_score = round(0.50 * delivery_score + 0.50 * content_score, 2)
 
-        # ── Final grade: derived strictly from overall_score, not from Gemini ──
+        # ── Final grade: derived from overall_score, not from Gemini ─────────
         if overall_score >= 0.85:
             overall_grade = "A"
         elif overall_score >= 0.70:
@@ -485,7 +582,7 @@ class FeedbackService:
             total_slides=total_slides,
             slide_scores=slide_scores,
             qa_scores=qa_scores,
-            top_recommendations=data.get("top_recommendations", []),
+            top_recommendations=top_recommendations,
             total_duration_minutes=total_duration_minutes,
             follow_up_stats=follow_up_stats,
             audience_profile=audience_profile,

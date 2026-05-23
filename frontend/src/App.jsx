@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useRef } from 'react'
+import React, { useState, useCallback, useRef, useEffect } from 'react'
 import { SlideViewer } from './components/SlideViewer.jsx'
 import { VideoCapture } from './components/VideoCapture.jsx'
 import { FeedbackPanel } from './components/FeedbackPanel.jsx'
@@ -43,7 +43,9 @@ export default function App() {
   // UI state
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState(null)
+  const [isEndingSession, setIsEndingSession] = useState(false)
   const fileInputRef = useRef(null)
+  const endSessionTimerRef = useRef(null)
 
   // ── WebSocket ────────────────────────────────────────────────────────────
   const handleWsMessage = useCallback((msg) => {
@@ -105,6 +107,11 @@ export default function App() {
         break
 
       case 'session_report':
+        if (endSessionTimerRef.current) {
+          clearTimeout(endSessionTimerRef.current)
+          endSessionTimerRef.current = null
+        }
+        setIsEndingSession(false)
         setReport(msg.payload)
         setView('report')
         break
@@ -116,6 +123,11 @@ export default function App() {
   }, [])
 
   const { send, connected } = useWebSocket(sessionId, handleWsMessage)
+
+  // Cancel the safety timer if the user navigates away (e.g. handleNewSession)
+  useEffect(() => () => {
+    if (endSessionTimerRef.current) clearTimeout(endSessionTimerRef.current)
+  }, [])
 
   // ── Media stream ─────────────────────────────────────────────────────────
   const { start: startMedia, stop: stopMedia, setVideoRef, recording,
@@ -133,6 +145,12 @@ export default function App() {
         body: JSON.stringify({ title: sessionTitle }),
       })
       const data = await res.json()
+      if (!res.ok) {
+        throw new Error(data.detail ?? `Server error ${res.status}`)
+      }
+      if (!data.id) {
+        throw new Error('Server returned no session ID')
+      }
       setSessionId(data.id)
     } catch (e) {
       setError('Failed to create session: ' + e.message)
@@ -210,11 +228,41 @@ export default function App() {
   }
 
   function handleEndSession() {
+    setIsEndingSession(true)
+    setError(null)
     send({ type: 'session_end', session_id: sessionId })
     stopMedia()
+    // Safety net: if the backend doesn't send session_report within 125s, let the
+    // user recover without having to hard-refresh.
+    endSessionTimerRef.current = setTimeout(() => {
+      endSessionTimerRef.current = null
+      setIsEndingSession(false)
+      setReport({
+        session_id: sessionId,
+        overall_grade: '—',
+        overall_score: 0,
+        delivery_score: 0,
+        content_score: 0,
+        qa_score: 0,
+        slides_presented: 0,
+        total_slides: 0,
+        slide_scores: [],
+        qa_scores: [],
+        top_recommendations: [
+          'Report generation timed out — check that the backend Gemini API key is valid and the container is running.',
+        ],
+        total_duration_minutes: 0,
+      })
+      setView('report')
+    }, 125000)
   }
 
   function handleNewSession() {
+    if (endSessionTimerRef.current) {
+      clearTimeout(endSessionTimerRef.current)
+      endSessionTimerRef.current = null
+    }
+    setIsEndingSession(false)
     setView('setup')
     setSessionId(null)
     setSessionTitle('')
@@ -370,6 +418,22 @@ export default function App() {
       {error && (
         <div style={sessionStyles.errorToast} onClick={() => setError(null)}>
           ⚠ {error}
+        </div>
+      )}
+
+      {/* Overlay shown while waiting for the session report */}
+      {isEndingSession && (
+        <div style={sessionStyles.endingOverlay}>
+          <div style={sessionStyles.endingCard}>
+            <div style={{ fontSize: 36, marginBottom: 12 }}>⏳</div>
+            <h3 style={{ margin: '0 0 8px 0', fontWeight: 600, fontSize: 17 }}>
+              Generating Your Report…
+            </h3>
+            <p style={{ color: 'var(--text2)', fontSize: 13, margin: 0, lineHeight: 1.6 }}>
+              Analysing your delivery and Q&amp;A performance.<br />
+              This usually takes 15–30 seconds.
+            </p>
+          </div>
         </div>
       )}
     </div>
@@ -607,5 +671,23 @@ const sessionStyles = {
     fontSize: 13,
     cursor: 'pointer',
     zIndex: 50,
+  },
+  endingOverlay: {
+    position: 'fixed',
+    inset: 0,
+    background: 'rgba(0,0,0,0.65)',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 100,
+  },
+  endingCard: {
+    background: 'var(--surface)',
+    border: '1px solid var(--border)',
+    borderRadius: 16,
+    padding: '36px 44px',
+    textAlign: 'center',
+    maxWidth: 340,
+    boxShadow: 'var(--shadow)',
   },
 }

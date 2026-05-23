@@ -602,7 +602,10 @@ async def _handle_session_end(ws: WebSocket, state: SessionState):
 
     # Generate final slide feedback — errors must not prevent the report from sending
     try:
-        await _generate_slide_feedback(ws, state, state.current_slide_index)
+        await asyncio.wait_for(
+            _generate_slide_feedback(ws, state, state.current_slide_index),
+            timeout=60.0,
+        )
     except Exception as exc:
         logger.warning("Session %s: final slide feedback failed (%s) — saving stub segment", state.session_id, exc)
         # Record stub segment so session report still has data for the last slide
@@ -628,23 +631,29 @@ async def _handle_session_end(ws: WebSocket, state: SessionState):
     # Aggregate follow-up stats across all completed Q&A sessions
     aggregate_follow_up_stats = _compute_follow_up_stats(state.completed_qa_sessions)
 
-    # Generate session report — fall back to a stub if Gemini is unavailable
+    # Generate session report — fall back to a stub if Gemini is unavailable or times out
     loop = asyncio.get_event_loop()
     total_slides = len(state.slide_deck_slides)
     try:
-        report = await loop.run_in_executor(
-            None,
-            feedback_service.generate_session_report,
-            state.session_id,
-            state.completed_segments,
-            state.completed_qa_sessions,
-            duration_minutes,
-            state.audience_profile,
-            aggregate_follow_up_stats,
-            total_slides,
+        report = await asyncio.wait_for(
+            loop.run_in_executor(
+                None,
+                feedback_service.generate_session_report,
+                state.session_id,
+                state.completed_segments,
+                state.completed_qa_sessions,
+                duration_minutes,
+                state.audience_profile,
+                aggregate_follow_up_stats,
+                total_slides,
+            ),
+            timeout=90.0,
         )
     except Exception as exc:
-        logger.warning("Session %s: session report generation failed (%s) — sending stub report", state.session_id, exc)
+        if isinstance(exc, asyncio.TimeoutError):
+            logger.warning("Session %s: session report timed out after 90 s — sending stub report", state.session_id)
+        else:
+            logger.warning("Session %s: session report generation failed (%s) — sending stub report", state.session_id, exc)
         from app.models.schemas import SessionReport, SlideScore, QAScore
 
         def _pace_score(wpm: float) -> float:

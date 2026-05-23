@@ -155,11 +155,19 @@ export function SessionReport({ report, onNewSession }) {
             )}
 
             {report.qa_scores.map((q, i) => (
-              <div key={i} style={styles.qaRow}>
+              <div key={i} style={{
+                ...styles.qaRow,
+                ...(q.is_follow_up ? styles.qaRowFollowUp : {}),
+              }}>
                 <div style={styles.qaRowTop}>
-                  <span style={styles.qaQ}>{q.question}</span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    {q.is_follow_up && (
+                      <span style={styles.followUpLabel}>↪ Follow-up</span>
+                    )}
+                    <span style={styles.qaQ}>{q.question}</span>
+                  </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                    {q.follow_up_count > 0 && (
+                    {!q.is_follow_up && q.follow_up_count > 0 && (
                       <span style={{ fontSize: 10, color: q.follow_up_count >= 2 ? '#d97706' : 'var(--text2)' }}>
                         ↪{q.follow_up_count}×
                       </span>
@@ -378,8 +386,24 @@ const styles = {
     borderRadius: 8,
     padding: '8px 12px',
   },
+  qaRowFollowUp: {
+    marginLeft: 16,
+    background: 'transparent',
+    borderStyle: 'dashed',
+    borderColor: 'var(--border)',
+    opacity: 0.85,
+  },
+  followUpLabel: {
+    display: 'block',
+    fontSize: 9,
+    fontWeight: 600,
+    color: 'var(--accent)',
+    textTransform: 'uppercase',
+    letterSpacing: '0.06em',
+    marginBottom: 2,
+  },
   qaRowTop: { display: 'flex', gap: 10, alignItems: 'flex-start', justifyContent: 'space-between' },
-  qaQ: { fontSize: 12, color: 'var(--text)', flex: 1 },
+  qaQ: { fontSize: 12, color: 'var(--text)' },
   qaFb: { fontSize: 11, color: 'var(--text2)', marginTop: 4 },
   audienceRow: { display: 'flex', flexWrap: 'wrap', gap: 6 },
   audienceChip: {
