@@ -8,7 +8,7 @@ const TYPE_COLOR = {
   clarification: 'badge-orange',
 }
 
-export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswering, onStartAnswer, answerTranscript, followUpFeedback, onDismissFollowUpFeedback }) {
+export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswering, onStartAnswer, followUpFeedback, onDismissFollowUpFeedback }) {
   const audioRef = useRef(null)
   const [audioReady, setAudioReady] = useState(false)
   const [audioPlaying, setAudioPlaying] = useState(false)
@@ -57,10 +57,9 @@ export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswe
     }
   }, [question?.audio_url])
 
-  // When evaluation arrives, clear the processing spinner
-  useEffect(() => {
-    if (evaluation) setProcessingAnswer(false)
-  }, [evaluation])
+  // Do NOT clear processingAnswer when evaluation arrives — keep the spinner
+  // running until the next question (or qa_complete) lands so the presenter
+  // never sees a stale "Start Answering" button during TTS/follow-up generation.
 
   if (qaComplete) {
     const fu = qaComplete.follow_up_stats
@@ -160,40 +159,20 @@ export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswe
         <p style={styles.questionText}>{question.text}</p>
       </div>
 
-      {/* Show "processing" spinner between Done click and evaluation arriving */}
-      {processingAnswer && !evaluation && (
+      {/* Spinner persists from "Done" click all the way until next question arrives:
+          Phase 1 — no evaluation yet  → evaluating
+          Phase 2 — evaluation arrived, follow-up coming → generating follow-up
+          Phase 2 — evaluation arrived, no follow-up    → loading next question   */}
+      {processingAnswer && (
         <div style={styles.processingRow}>
           <div style={styles.spinner} />
-          <span style={{ fontSize: 12, color: 'var(--text2)' }}>Transcribing &amp; evaluating your answer…</span>
-        </div>
-      )}
-
-      {evaluation && (
-        <div style={styles.evalCard}>
-          <div style={styles.evalHeader}>
-            <span style={{ fontWeight: 600, fontSize: 12 }}>Your Answer</span>
-            <ScoreBadge score={evaluation.score} />
-          </div>
-          {/* Show what was transcribed from the user's speech */}
-          {answerTranscript && answerTranscript !== '(no answer provided)' && (
-            <p style={styles.answerText}>"{answerTranscript}"</p>
-          )}
-          {answerTranscript === '(no answer provided)' && (
-            <p style={{ ...styles.evalFeedback, color: 'var(--danger)', marginBottom: 4 }}>
-              ⚠ No answer was captured — check your microphone.
-            </p>
-          )}
-          <p style={styles.evalFeedback}>{evaluation.feedback}</p>
-          {evaluation.hint && (
-            <p style={{ ...styles.evalFeedback, color: 'var(--accent)', marginTop: 4 }}>
-              💡 Hint: {evaluation.hint}
-            </p>
-          )}
-          {evaluation.follow_up && (
-            <p style={{ ...styles.evalFeedback, color: 'var(--warn)', marginTop: 4 }}>
-              ↪ Follow-up coming next…
-            </p>
-          )}
+          <span style={{ fontSize: 12, color: 'var(--text2)' }}>
+            {!evaluation
+              ? 'Answer received — evaluating…'
+              : evaluation.follow_up
+                ? '↪ Generating follow-up question…'
+                : 'Loading next question…'}
+          </span>
         </div>
       )}
 
@@ -210,16 +189,6 @@ export function QAMode({ question, evaluation, qaComplete, onAnswerDone, isAnswe
         ) : null}
       </div>
     </div>
-  )
-}
-
-function ScoreBadge({ score }) {
-  const pct = Math.round(score * 100)
-  const color = scoreColor(score)
-  return (
-    <span style={{ fontSize: 13, fontWeight: 700, color }}>
-      {pct}%
-    </span>
   )
 }
 
@@ -264,30 +233,6 @@ const styles = {
     fontWeight: 500,
   },
   speaking: { fontSize: 11, color: 'var(--accent2)' },
-  evalCard: {
-    background: 'var(--surface)',
-    border: '1px solid var(--border)',
-    borderRadius: 8,
-    padding: 12,
-  },
-  evalHeader: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  answerText: {
-    fontSize: 12,
-    color: 'var(--text2)',
-    fontStyle: 'italic',
-    lineHeight: 1.5,
-    marginBottom: 8,
-    padding: '6px 8px',
-    background: 'var(--surface2)',
-    borderRadius: 6,
-    borderLeft: '3px solid var(--accent)',
-  },
-  evalFeedback: { fontSize: 12, color: 'var(--text)', lineHeight: 1.5 },
   answerControls: { display: 'flex', gap: 8 },
   processingRow: {
     display: 'flex',

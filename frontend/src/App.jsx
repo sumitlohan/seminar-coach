@@ -401,7 +401,6 @@ export default function App() {
               onStartAnswer={handleStartAnswer}
               onAnswerDone={handleAnswerDone}
               isAnswering={isAnswering}
-              answerTranscript={answerTranscript}
               followUpFeedback={followUpFeedback}
               onDismissFollowUpFeedback={() => setFollowUpFeedback(null)}
             />
